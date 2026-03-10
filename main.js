@@ -4,11 +4,15 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 const app = document.getElementById('app');
 const sunToggleInput = document.getElementById('sun-toggle');
 const sunStatus = document.getElementById('sun-status');
+const fogToggleInput = document.getElementById('fog-toggle');
+const fogStatus = document.getElementById('fog-status');
 const fullscreenToggleButton = document.getElementById('fullscreen-toggle');
 let pseudoFullscreen = false;
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.FogExp2(0x7ea6bf, 0.0104);
+const fogDensity = 0.0104;
+scene.fog = new THREE.FogExp2(0x7ea6bf, fogDensity);
+let fogEnabled = true;
 
 const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 1400);
 camera.position.set(52, 42, 115);
@@ -418,9 +422,16 @@ for (let i = 0; i < pos.count; i += 1) {
   const h = THREE.MathUtils.clamp((y + 12) / 78, 0, 1);
   const moisture = THREE.MathUtils.clamp(valleyCurve + 0.1, 0, 1);
 
+  const grassPatchNoise = Math.sin(x * 0.11 + z * 0.08) * 0.5 + 0.5;
+  const grassPatch = THREE.MathUtils.smoothstep(grassPatchNoise, 0.58, 0.9);
+  const grassBand = THREE.MathUtils.smoothstep(10, 30, y) * (1.0 - THREE.MathUtils.smoothstep(40, 56, y));
+  const grassSlopeMask = THREE.MathUtils.smoothstep(0.18, 0.62, valleyCurve) * (1.0 - THREE.MathUtils.smoothstep(78, 118, sideDistance));
+  const grassAmount = grassPatch * grassBand * grassSlopeMask * 0.18;
+
   const c = new THREE.Color();
   c.lerpColors(rockLow, rockMid, Math.pow(h, 0.85));
   c.lerp(moss, (1 - h) * moisture * 0.33);
+  c.lerp(new THREE.Color(0x5d7650), grassAmount);
   if (h > 0.65) {
     c.lerp(snow, Math.pow((h - 0.65) / 0.35, 1.4) * 0.75);
   }
@@ -441,7 +452,7 @@ const terrainMaterial = new THREE.MeshStandardMaterial({
 const rockTextures = createRockTextures(512);
 const rockTriSettings = {
   scale: 0.115,
-  blendSharpness: 5.2,
+  blendSharpness: 2.8,
   albedoStrength: 1.08,
   roughnessStrength: 0.9,
   detailStrength: 0.34,
@@ -637,6 +648,81 @@ terrain.receiveShadow = true;
 terrain.castShadow = true;
 scene.add(terrain);
 
+function hashCoord(x, z, seed = 0) {
+  const v = Math.sin(x * 127.1 + z * 311.7 + seed * 37.7) * 43758.5453123;
+  return v - Math.floor(v);
+}
+
+const terrainNormals = terrainGeo.attributes.normal;
+const grassClumpGeometry = new THREE.ConeGeometry(0.34, 1.7, 5, 1);
+grassClumpGeometry.translate(0, 0.85, 0);
+
+const grassClumpMaterial = new THREE.MeshStandardMaterial({
+  color: 0x6f8f57,
+  roughness: 0.96,
+  metalness: 0.0,
+  flatShading: true
+});
+
+const maxGrassClumps = 520;
+const grassClumps = new THREE.InstancedMesh(grassClumpGeometry, grassClumpMaterial, maxGrassClumps);
+grassClumps.castShadow = true;
+grassClumps.receiveShadow = true;
+
+const grassUp = new THREE.Vector3(0, 1, 0);
+const grassNormal = new THREE.Vector3();
+const grassGrowDir = new THREE.Vector3();
+const grassTint = new THREE.Color();
+const grassDummy = new THREE.Object3D();
+
+let grassPlaced = 0;
+for (let i = 0; i < pos.count && grassPlaced < maxGrassClumps; i += 1) {
+  const x = pos.getX(i);
+  const y = pos.getY(i);
+  const z = pos.getZ(i);
+
+  grassNormal.set(terrainNormals.getX(i), terrainNormals.getY(i), terrainNormals.getZ(i)).normalize();
+
+  const sideDistance = Math.abs(x);
+  const heightFactor = THREE.MathUtils.clamp((y + 6) / 52, 0, 1);
+  const slopeFactor = grassNormal.y;
+  const grassChance = hashCoord(x, z, 1.0);
+
+  const suitableHeight = y > 8 && y < 46;
+  const suitableSlope = slopeFactor > 0.48 && slopeFactor < 0.9;
+  const suitableBand = sideDistance > 24 && sideDistance < 108;
+  const sparseEnough = grassChance > 0.982;
+
+  if (!suitableHeight || !suitableSlope || !suitableBand || !sparseEnough) {
+    continue;
+  }
+
+  const yaw = hashCoord(x, z, 2.0) * Math.PI * 2;
+  const scale = 0.75 + hashCoord(x, z, 3.0) * 1.15 + heightFactor * 0.18;
+
+  grassGrowDir.copy(grassNormal).lerp(grassUp, 0.72).normalize();
+  grassDummy.position.set(x, y + 0.08, z);
+  grassDummy.quaternion.setFromUnitVectors(grassUp, grassGrowDir);
+  grassDummy.rotateY(yaw);
+  grassDummy.scale.setScalar(scale);
+  grassDummy.updateMatrix();
+
+  grassClumps.setMatrixAt(grassPlaced, grassDummy.matrix);
+
+  grassTint.setHSL(
+    0.26 + hashCoord(x, z, 4.0) * 0.03,
+    0.28 + hashCoord(x, z, 5.0) * 0.14,
+    0.34 + hashCoord(x, z, 6.0) * 0.1
+  );
+  grassClumps.setColorAt(grassPlaced, grassTint);
+  grassPlaced += 1;
+}
+
+grassClumps.count = grassPlaced;
+grassClumps.instanceMatrix.needsUpdate = true;
+if (grassClumps.instanceColor) grassClumps.instanceColor.needsUpdate = true;
+scene.add(grassClumps);
+
 const water = new THREE.Mesh(
   new THREE.PlaneGeometry(88, 430, 220, 460),
   new THREE.ShaderMaterial({
@@ -824,6 +910,13 @@ function setSunEnabled(enabled) {
   if (sunStatus) sunStatus.textContent = enabled ? 'Sun: ON (press L)' : 'Sun: OFF (press L)';
 }
 
+function setFogEnabled(enabled) {
+  fogEnabled = enabled;
+  scene.fog.density = enabled ? fogDensity : 0;
+  if (fogToggleInput) fogToggleInput.checked = enabled;
+  if (fogStatus) fogStatus.textContent = enabled ? 'Fog: ON (press G)' : 'Fog: OFF (press G)';
+}
+
 function isNativeFullscreen() {
   return !!document.fullscreenElement;
 }
@@ -887,6 +980,12 @@ if (sunToggleInput) {
   });
 }
 
+if (fogToggleInput) {
+  fogToggleInput.addEventListener('change', (event) => {
+    setFogEnabled(event.target.checked);
+  });
+}
+
 if (fullscreenToggleButton) {
   fullscreenToggleButton.addEventListener('click', () => {
     toggleFullscreen();
@@ -906,12 +1005,17 @@ window.addEventListener('keydown', (event) => {
     setSunEnabled(!sunEnabled);
   }
 
+  if (event.key.toLowerCase() === 'g') {
+    setFogEnabled(!fogEnabled);
+  }
+
   if (event.key.toLowerCase() === 'f') {
     toggleFullscreen();
   }
 });
 
 setSunEnabled(true);
+setFogEnabled(true);
 updateFullscreenButton();
 
 const clock = new THREE.Clock();
